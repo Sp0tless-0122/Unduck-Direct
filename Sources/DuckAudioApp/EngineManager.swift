@@ -56,7 +56,11 @@ private struct Identity {
     @Published var outputDeviceID: AudioDeviceID = 0
     @Published var tapped: Set<AudioObjectID> = []
     var modeChanged: ((MixSession.Control, Bool, Bool) -> Void)?
-    private let engine = PerAppTapEngine()
+    private let engine = PerAppTapEngine(verifyCopies:true)
+    @Published var formatDescription = "直通"
+    @Published var processingDescription = "当前没有应用由软件处理"
+    private var liveStream: DeviceStream?
+    private var reportedStats = Set<AudioObjectID>()
     private var started = false
     private var visible = false
     private var clock: Timer?
@@ -207,6 +211,12 @@ private struct Identity {
             if callers != names { callers = names }
         }
         let (device, uid) = resolveOutput()
+        let format = DeviceStream.read(device)
+        if format != liveStream || engine.faulted {
+            liveStream = format
+            reportedStats.removeAll()
+            refreshNeeded = true
+        }
         if outputs != currentOutput || currentDevice != device || currentUID != uid {
             // Restore the same saved level on a restarted stream or endpoint,
             // even on a quick disconnect/reconnect within the release ramp.
@@ -223,7 +233,32 @@ private struct Identity {
         if detected != session.detected { transition(detected:detected) }
         if refreshNeeded && !returning { reconcile() }
         if visible { updatePanel(info) }
+        if visible || !tapped.isSubset(of:reportedStats) { updateDiagnostics() }
         report()
+    }
+
+    private func updateDiagnostics() {
+        let values = engine.diagnostics
+        for (id,stats) in values where !reportedStats.contains(id) {
+            if stats.copied + stats.rendered >= 128 {
+                let checked = min(stats.copied,128)
+                log.notice("Audio check: \(stats.summary,privacy:.public) verifiedBlocks=\(checked,privacy:.public)")
+                reportedStats.insert(id)
+            }
+        }
+        guard visible else { return }
+        let hz = liveStream.map { "\(Int($0.rate)) Hz · \($0.channels) 声道" } ?? "等待设备"
+        formatDescription = hz
+        guard !values.isEmpty else {
+            processingDescription = engine.bypassed ? "格式不兼容，已恢复直通" : "当前直通，无接管通道"
+            return
+        }
+        let routes = values.values
+        let native = routes.filter(\.native).count
+        let faults = routes.reduce(0) { $0 + $1.faults + $1.copyErrors }
+        let type = native == routes.count ? "设备流" : (native == 0 ? "兼容模式" : "混合模式")
+        let sync = routes.contains { $0.drift } ? "漂移补偿开" : "漂移补偿关"
+        processingDescription = "\(type) · Float32 · \(sync) · 缓冲异常 \(faults)"
     }
 
     private func report() {
@@ -271,13 +306,14 @@ private struct Identity {
                 }
                 return result
             }
-            issue = ""
+            issue = engine.bypassed ? "部分应用格式异常，已恢复直通" : ""
         } catch {
             log.error("Route failed: \(String(describing:error),privacy:.public)")
             issue = "部分音频通道未就绪，正在重试"
             refreshNeeded = true
         }
         tapped = engine.activeIDs
+        reportedStats.formIntersection(tapped)
         report()
     }
 

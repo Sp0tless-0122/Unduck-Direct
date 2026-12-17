@@ -397,7 +397,18 @@ struct ContentView: View {
         VStack(alignment:.leading,spacing:12) {
             Toggle("登录时启动",isOn:Binding(get:{manager.launchAtLogin},set:{manager.setLaunchAtLogin($0)}))
                 .toggleStyle(.switch).tint(Theme.teal)
-            Divider()
+            VStack(alignment:.leading,spacing:5) {
+                HStack {
+                    Label("音频诊断",systemImage:"waveform").font(.system(size:12,weight:.semibold))
+                    Spacer()
+                    Text(manager.formatDescription).foregroundStyle(Theme.teal2).monospacedDigit()
+                }
+                Text(manager.processingDescription).font(.system(size:11)).foregroundStyle(Theme.ink2)
+                    .lineLimit(1).minimumScaleFactor(0.85)
+            }
+            .font(.system(size:12)).padding(10)
+            .background(Theme.teal.opacity(0.08),in:RoundedRectangle(cornerRadius:12))
+            .overlay(RoundedRectangle(cornerRadius:12).strokeBorder(Theme.teal.opacity(0.26)))
             HStack {
                 Text("通话白名单").font(.headline)
                 Spacer()
@@ -419,7 +430,7 @@ struct ContentView: View {
                         }.padding(.horizontal,10).frame(height:32).background(.white.opacity(0.045),in:RoundedRectangle(cornerRadius:8))
                     }
                 }
-            }.frame(height:270)
+            }.frame(height:220)
             Button(confirmReset ? "再次点击以恢复 14 项默认白名单" : "恢复默认白名单") {
                 if confirmReset { manager.resetRules() }
                 confirmReset.toggle()

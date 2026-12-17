@@ -6,6 +6,7 @@ import Foundation
 struct DuckAudioSelfTest {
     static func main() {
         var failures: [String] = []
+        PCMTests.run(&failures)
         var pin = OutputChoice()
         let jack = AudioOutputDevice(id:82, name:"外置耳机",uid:"jack")
         let bt = AudioOutputDevice(id:91, name:"蓝牙",uid:"bt")

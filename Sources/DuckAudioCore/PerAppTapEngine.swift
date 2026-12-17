@@ -2,6 +2,7 @@ import CoreAudio
 import Dispatch
 import Synchronization
 import Foundation
+import OSLog
 
 /// nil means no tap. Slider position alone never selects a route.
 public enum DirectRoute {
@@ -76,7 +77,17 @@ public final class PerAppTapEngine: @unchecked Sendable {
     /// This associates output-only helpers with the process that owns the mic.
     public var activeCallFamilies: Set<String> = []
 
-    public init() {}
+    private var lastStream: DeviceStream?
+    private let verifyCopies: Bool
+    private var compatibilityOnly: Set<AudioObjectID> = []
+    private var blocked: Set<AudioObjectID> = []
+    public init(verifyCopies: Bool = false) { self.verifyCopies = verifyCopies }
+
+    public var diagnostics: [AudioObjectID:RenderStats] {
+        lock.withLock { pipelines.mapValues { $0.stats } }
+    }
+    public var faulted: Bool { lock.withLock { pipelines.values.contains { $0.unhealthy } } }
+    public var bypassed: Bool { !blocked.isEmpty }
     deinit { try? stop() }
 
     public func start() throws {
@@ -86,6 +97,9 @@ public final class PerAppTapEngine: @unchecked Sendable {
 
     public func stop() throws {
         inCall = false
+        compatibilityOnly.removeAll()
+        blocked.removeAll()
+        lastStream = nil
         releaseProtection()
         unduckTimer?.cancel(); unduckTimer = nil
 
@@ -161,12 +175,27 @@ public final class PerAppTapEngine: @unchecked Sendable {
         let desiredProcesses = prioritized.filter { selected[$0.objectID] != nil }
         let desiredIDs = Set(desiredProcesses.map(\.objectID))
 
-        let deviceChanged = idChanged || self.outputDeviceUID != outputUID
+        let outputStream = DeviceStream.read(output.id)
+        let deviceChanged = idChanged || self.outputDeviceUID != outputUID || outputStream != lastStream
+        lastStream = outputStream
+        if deviceChanged { compatibilityOnly.removeAll(); blocked.removeAll() }
+        compatibilityOnly.formIntersection(desiredIDs)
+        blocked.formIntersection(desiredIDs)
         self.outputDeviceUID = outputUID
 
         let existing = lock.withLock { pipelines }
-        let removedIDs = deviceChanged ? Set(existing.keys) : Set(existing.keys).subtracting(desiredIDs)
+        var removedIDs = deviceChanged ? Set(existing.keys) : Set(existing.keys).subtracting(desiredIDs)
 
+        // Never leave an app muted behind a broken route. One retry using
+        // the compatibility tap, then release until the stream changes.
+        if !deviceChanged {
+            for (id, route) in existing where route.unhealthy && desiredIDs.contains(id) {
+                removedIDs.insert(id)
+                Logger(subsystem:"local.unduck.direct",category:"format").error("Invalid stream, releasing: \(route.stats.summary,privacy:.public)")
+                if route.stats.native { compatibilityOnly.insert(id) }
+                else { blocked.insert(id) }
+            }
+        }
         var firstError: Error?
         for objectID in removedIDs {
             guard let pipeline = lock.withLock({ pipelines.removeValue(forKey: objectID) }) else { continue }
@@ -181,15 +210,17 @@ public final class PerAppTapEngine: @unchecked Sendable {
                 continue
             }
 
+            if blocked.contains(process.objectID) { continue }
             let pipeline = ProcessTapPipeline(
                 processObjectID: process.objectID,
                 outputDeviceID: output.id,
                 outputDeviceUID: outputUID,
-                sampleRate: output.nominalSampleRate ?? 48_000,
-                initialGain: level
+                stream: outputStream,
+                initialGain: level,
+                verifyCopies: verifyCopies
             )
             do {
-                try pipeline.start()
+                try pipeline.start(allowNative: !compatibilityOnly.contains(process.objectID))
                 lock.withLock { pipelines[process.objectID] = pipeline }
             } catch {
                 fputs("[engine] tap creation failed for process \(process.objectID): \(error)\n", stderr)
@@ -261,7 +292,32 @@ private final class ProcessTapPipeline: @unchecked Sendable {
     let processObjectID: AudioObjectID
     let outputDeviceID: AudioObjectID
     let outputDeviceUID: String
-    private let rampCoefficient: Float
+    private var rampCoefficient: Float = 0
+    private let stream: DeviceStream?
+    private let verifyCopies: Bool
+    private var native = false
+    private var drift = true
+    private var captureRate: Double = 0
+    private var inputShape: StreamShape?
+    private var sinkShape: StreamShape?
+    private var startTime = 0.0
+    private let copied = Atomic<Int>(0)
+    private let processed = Atomic<Int>(0)
+    private let faults = Atomic<Int>(0)
+    private let copyErrors = Atomic<Int>(0)
+    private let consecutive = Atomic<Int>(0)
+    private let log = Logger(subsystem:"local.unduck.direct",category:"format")
+    var unhealthy: Bool {
+        consecutive.load(ordering:.relaxed) >= 5 || copyErrors.load(ordering:.relaxed) > 0 ||
+            (isStarted && ProcessInfo.processInfo.systemUptime-startTime > 2 &&
+             copied.load(ordering:.relaxed) == 0 && processed.load(ordering:.relaxed) == 0)
+    }
+    var stats: RenderStats {
+        RenderStats(native:native, tapRate:captureRate, rate:sinkShape?.rate ?? 0,
+                    channels:sinkShape?.channels ?? 0, drift:drift, copied:copied.load(ordering:.relaxed),
+                    rendered:processed.load(ordering:.relaxed), faults:faults.load(ordering:.relaxed),
+                    copyErrors:copyErrors.load(ordering:.relaxed))
+    }
 
     private let level = Atomic<Float>(1)
     private let silent = Atomic<Bool>(false)
@@ -288,13 +344,15 @@ private final class ProcessTapPipeline: @unchecked Sendable {
         processObjectID: AudioObjectID,
         outputDeviceID: AudioObjectID,
         outputDeviceUID: String,
-        sampleRate: Float64,
-        initialGain: Float
+        stream: DeviceStream?,
+        initialGain: Float,
+        verifyCopies: Bool
     ) {
         self.processObjectID = processObjectID
         self.outputDeviceID = outputDeviceID
         self.outputDeviceUID = outputDeviceUID
-        self.rampCoefficient = 1 - exp(-1 / (Float(max(sampleRate, 1)) * 0.030))
+        self.stream = stream
+        self.verifyCopies = verifyCopies
         gain = initialGain
         currentGainStorage.initialize(to: initialGain)
     }
@@ -304,10 +362,26 @@ private final class ProcessTapPipeline: @unchecked Sendable {
         currentGainStorage.deinitialize(count: 1); currentGainStorage.deallocate()
     }
 
-    func start() throws {
-        guard #available(macOS 14.2, *) else { throw Phase0Error.unsupportedOS }
+    func start(allowNative: Bool) throws {
+        if allowNative, let stream, stream.canBind(processObjectID,to:outputDeviceID) {
+            do {
+                try create(boundTo:stream)
+                return
+            } catch {
+                log.notice("Device route unavailable: \(String(describing:error),privacy:.public), checking compatibility")
+            }
+        }
+        try create(boundTo:nil)
+    }
 
-        let description = CATapDescription(stereoMixdownOfProcesses: [processObjectID])
+    private func create(boundTo deviceStream: DeviceStream?) throws {
+        native = deviceStream != nil
+        let description: CATapDescription
+        if let stream = deviceStream {
+            description = CATapDescription(processes:[processObjectID], deviceUID:outputDeviceUID, stream:UInt(stream.index))
+        } else {
+            description = CATapDescription(stereoMixdownOfProcesses:[processObjectID])
+        }
         description.name = "Unduck Direct \(processObjectID)"
         description.uuid = UUID()
         description.isPrivate = true
@@ -320,6 +394,17 @@ private final class ProcessTapPipeline: @unchecked Sendable {
                 operation: "AudioHardwareCreateProcessTap(\(processObjectID))"
             )
 
+            guard let tap = StreamShape.format(tapID,kAudioTapPropertyFormat), tap.usable else {
+                throw AudioHardwareError(operation:"Unsupported tap format",status:kAudioHardwareUnsupportedOperationError)
+            }
+            captureRate = tap.rate
+            if let stream = deviceStream,
+               tap.rate != stream.rate || tap.channels != stream.channels {
+                throw AudioHardwareError(operation:"Tap vs device format",status:kAudioHardwareUnsupportedOperationError)
+            }
+            // A matching nominal rate alone is not evidence of a shared clock.
+            drift = !native || StreamShape.needsDriftCorrection(source:StreamShape.clock(tapID),
+                device:StreamShape.clock(outputDeviceID),ratesMatch:tap.rate == deviceStream?.rate)
             let aggregateDescription: [String: Any] = [
                 kAudioAggregateDeviceUIDKey: "local.unduck.direct.process.\(UUID().uuidString)",
                 kAudioAggregateDeviceNameKey: "Unduck Direct \(processObjectID)",
@@ -327,7 +412,7 @@ private final class ProcessTapPipeline: @unchecked Sendable {
                 kAudioAggregateDeviceIsStackedKey: 1,
                 kAudioAggregateDeviceTapListKey: [[
                     kAudioSubTapUIDKey: description.uuid.uuidString,
-                    kAudioSubTapDriftCompensationKey: 1
+                    kAudioSubTapDriftCompensationKey: drift ? 1 : 0
                 ]],
                 kAudioAggregateDeviceTapAutoStartKey: 1,
                 kAudioAggregateDeviceSubDeviceListKey: [[
@@ -342,6 +427,20 @@ private final class ProcessTapPipeline: @unchecked Sendable {
                 operation: "AudioHardwareCreateAggregateDevice(\(processObjectID))"
             )
 
+            // Verify the aggregate's actual virtual IO formats, never the DAC's
+            // physical representation. HAL may interleave a planar tap.
+            let ins = StreamShape.streams(aggregateDeviceID,scope:kAudioObjectPropertyScopeInput)
+            let outs = StreamShape.streams(aggregateDeviceID,scope:kAudioObjectPropertyScopeOutput)
+            guard let last = ins.last, let first = outs.first,
+                  let src = StreamShape.virtual(last), let dst = StreamShape.virtual(first),
+                  src.usable, dst.usable, src.rate == dst.rate,
+                  dst.rate == stream?.rate, src.channels == tap.channels,
+                  (!native || (src.channels == dst.channels && dst.rate == tap.rate)) else {
+                throw AudioHardwareError(operation:"Unsafe aggregate format",status:kAudioHardwareUnsupportedOperationError)
+            }
+            inputShape = src
+            sinkShape = dst
+            rampCoefficient = 1 - exp(-1 / (Float(dst.rate) * 0.030))
             let queue = DispatchQueue(label: "local.unduck.direct.process.\(processObjectID)", qos: .userInitiated)
             let block: AudioDeviceIOBlock = { [weak self] _, inputData, _, outputData, _ in
                 self?.render(inputData: inputData, outputData: outputData)
@@ -354,7 +453,9 @@ private final class ProcessTapPipeline: @unchecked Sendable {
                 AudioDeviceStart(aggregateDeviceID, ioProcID),
                 operation: "AudioDeviceStart(\(processObjectID))"
             )
+            startTime = ProcessInfo.processInfo.systemUptime
             isStarted = true
+            log.notice("Opened \(self.stats.summary,privacy:.public) inPlanar=\(src.planar,privacy:.public) outPlanar=\(dst.planar,privacy:.public)")
         } catch {
             destroyResources()
             throw error
@@ -419,51 +520,31 @@ private final class ProcessTapPipeline: @unchecked Sendable {
         for output in outputs where output.mData != nil {
             memset(output.mData!, 0, Int(output.mDataByteSize))
         }
-        guard let inputData else { peakValue.store(0, ordering: .relaxed); return }
-
-        let inputs = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inputData))
-        guard !inputs.isEmpty, !outputs.isEmpty else { peakValue.store(0, ordering: .relaxed); return }
-
-        let targetGain = isMuted ? 0 : gain
-        var currentGain = currentGainStorage.pointee
-        var peak: Float = 0
-
-        for outputIndex in outputs.indices {
-            guard let inputIndex = PerAppBufferRouting.inputIndex(
-                inputBufferCount: inputs.count,
-                outputBufferCount: outputs.count,
-                outputIndex: outputIndex
-            ),
-                  let inputRaw = inputs[inputIndex].mData,
-                  let outputRaw = outputs[outputIndex].mData else { continue }
-
-            let input = inputs[inputIndex]
-            let output = outputs[outputIndex]
-            let inputChannels = max(1, Int(input.mNumberChannels))
-            let outputChannels = max(1, Int(output.mNumberChannels))
-            let inputSamples = Int(input.mDataByteSize) / MemoryLayout<Float>.stride
-            let outputSamples = Int(output.mDataByteSize) / MemoryLayout<Float>.stride
-            let frames = min(inputSamples / inputChannels, outputSamples / outputChannels)
-            guard frames > 0 else { continue }
-
-            let inputPointer = inputRaw.assumingMemoryBound(to: Float.self)
-            let outputPointer = outputRaw.assumingMemoryBound(to: Float.self)
-            for frame in 0..<frames {
-                currentGain = abs(targetGain - currentGain) < 0.00015 ? targetGain : currentGain + (targetGain - currentGain) * rampCoefficient
-                let inputBase = frame * inputChannels
-                let outputBase = frame * outputChannels
-                for channel in 0..<outputChannels {
-                    let sourceChannel: Int
-                    if inputChannels == 1 { sourceChannel = 0 }
-                    else { sourceChannel = min(channel, inputChannels - 1) }
-                    let source = inputPointer[inputBase + sourceChannel]
-                    if abs(source) > peak { peak = abs(source) }
-                    outputPointer[outputBase + channel] = DirectRoute.sample(source, gain: currentGain)
-                }
-            }
+        guard let inputData, let src = inputShape, let dst = sinkShape else {
+            _ = faults.wrappingAdd(1,ordering:.relaxed)
+            _ = consecutive.wrappingAdd(1,ordering:.relaxed)
+            return
         }
-
-        currentGainStorage.pointee = currentGain
-        peakValue.store(peak, ordering: .relaxed)
+        let inputs = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating:inputData))
+        var peak: Float = 0
+        let result = PCMTransfer.run(input:inputs,output:outputs,
+            channels:src.channels,outputChannels:dst.channels,planar:src.planar,
+            mayCopy:src == dst && captureRate == dst.rate,
+            verify:verifyCopies && copied.load(ordering:.relaxed) < 128,
+            gain:&currentGainStorage.pointee,target:isMuted ? 0 : gain,
+            smoothing:rampCoefficient,peak:&peak)
+        switch result {
+        case .copied: _ = copied.wrappingAdd(1,ordering:.relaxed)
+        case .processed: _ = processed.wrappingAdd(1,ordering:.relaxed)
+        case .mismatch:
+            _ = faults.wrappingAdd(1,ordering:.relaxed)
+            _ = consecutive.wrappingAdd(1,ordering:.relaxed)
+            return
+        case .copyError:
+            _ = copyErrors.wrappingAdd(1,ordering:.relaxed)
+            return
+        }
+        consecutive.store(0,ordering:.relaxed)
+        peakValue.store(peak,ordering:.relaxed)
     }
 }

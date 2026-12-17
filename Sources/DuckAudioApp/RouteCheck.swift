@@ -14,7 +14,7 @@ import OSLog
         guard AudioConsent.status() == 0 else { log.notice("Route test deferred: permission missing"); return }
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString+".wav")
         let player = Process()
-        let probe = PerAppTapEngine()
+        let probe = PerAppTapEngine(verifyCopies:true)
         defer {
             try? probe.stop()
             if player.isRunning { player.terminate() }
@@ -50,7 +50,10 @@ import OSLog
                 }
                 guard found else { log.error("Silent child unavailable"); return }
                 counts.append(probe.activeIDs.count)
-                try await Task.sleep(for:.milliseconds(290))
+                try await Task.sleep(for:.milliseconds(mix ? 1000 : 290))
+                if mix, let stats = probe.diagnostics.values.first {
+                    log.notice("Test route: \(stats.summary,privacy:.public)")
+                }
             }
             log.notice("Silent test direct-mix100-direct taps=\(String(describing:counts),privacy:.public)")
         } catch { log.error("Route check: \(String(describing:error),privacy:.public)") }
