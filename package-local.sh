@@ -18,8 +18,8 @@ cat > "$C/Info.plist" <<'PLIST'
 <key>CFBundleDisplayName</key><string>Unduck Direct</string>
 <key>CFBundleIconFile</key><string>Direct</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.5.0</string>
-<key>CFBundleVersion</key><string>6</string>
+<key>CFBundleShortVersionString</key><string>1.5.1</string>
+<key>CFBundleVersion</key><string>7</string>
 <key>CFBundleDevelopmentRegion</key><string>zh-Hans</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>LSUIElement</key><true/>

@@ -113,6 +113,7 @@ private struct Identity {
     private var verifyOutput: Task<Void,Never>?
     private var noticeExpiry = Date.distantPast
     @Published var pinnedUID: String?
+    @Published private(set) var fixedOutput = false
     @Published var outputNotice = ""
     private var outputAddress = AudioObjectPropertyAddress(mSelector:kAudioHardwarePropertyDefaultOutputDevice,
         mScope:kAudioObjectPropertyScopeGlobal,mElement:kAudioObjectPropertyElementMain)
@@ -239,12 +240,18 @@ private struct Identity {
         let format = DeviceStream.read(device)
         events.observe(processes,device:device,outputs:outputDevices)
         let changed = device != currentDevice || uid != currentUID || format != liveStream
-        let moving = changed || before != device || (pinnedUID != nil && pinnedUID != uid)
+        let changingOutput = pinnedUID != nil && pinnedUID != uid
+        let moving = changed || before != device || changingOutput
+        if changingOutput && !outputChoice.fixed && outputDevices.contains(where:{ $0.uid == pinnedUID }) {
+            settlingUntil = max(settlingUntil,time + 0.25)
+            wake(after:0.26)
+        }
         if changed {
             // A stable default already in use at launch needs no switch delay.
             let initial = currentUID == nil && currentDevice == 0 && before == device && time >= settlingUntil
-            settlingUntil = initial ? time : time + 0.22
-            wake(after:0.23)
+            let delay = currentDevice != device && !initial ? 0.42 : 0.22
+            settlingUntil = initial ? time : time + delay
+            wake(after:delay + 0.01)
             if returning { fade?.cancel(); returning = false }
             reportedStats.removeAll()
             log.notice("Endpoint id=\(device,privacy:.public) rate=\(format?.rate ?? 0,privacy:.public) channels=\(format?.channels ?? 0,privacy:.public)")
@@ -568,9 +575,9 @@ private struct Identity {
         setOutputDevice(nil)
     }
 
-    func setOutputDevice(_ device: AudioOutputDevice?) {
+    func setOutputDevice(_ device: AudioOutputDevice?, pin: Bool = false) {
         verifyOutput?.cancel()
-        outputChoice.choose(device)
+        outputChoice.choose(device,pin:pin)
         outputNotice = ""
         scanAfter = 0
         poll()
@@ -602,6 +609,8 @@ private struct Identity {
         if let temp = outputChoice.temporaryUID {
             if let dev = outputDevices.first(where:{ $0.uid == temp }) { temporaryEndpoint = dev }
         } else { temporaryEndpoint = nil }
+        if fixedOutput != outputChoice.fixed { fixedOutput = outputChoice.fixed }
+        if let delay = outputChoice.releaseDelay(now:time) { wake(after:delay + 0.02) }
         if pinnedUID != outputChoice.uid { pinnedUID = outputChoice.uid }
         if temporaryUID != outputChoice.temporaryUID { temporaryUID = outputChoice.temporaryUID }
         switch decision {

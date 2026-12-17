@@ -12,7 +12,7 @@ private struct Surface: ViewModifier {
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius:radius,style:.continuous)
         let fill = opaque || contrast == .increased ? Color(nsColor:.controlBackgroundColor)
-            : Color.white.opacity(scheme == .dark ? 0.10 : 0.30)
+            : Color.white.opacity(scheme == .dark ? 0.09 : 0.40)
         content.background(fill,in:shape)
             .overlay(shape.strokeBorder(LinearGradient(colors:[.white.opacity(0.42),.white.opacity(0.06)],
                 startPoint:.top,endPoint:.bottom),lineWidth:0.8).allowsHitTesting(false))
@@ -44,7 +44,7 @@ struct ContentView: View {
     }
     private var background:Color {
         if opaque || contrast == .increased { return Color(nsColor:.windowBackgroundColor) }
-        return scheme == .dark ? Color.black.opacity(0.49) : Color.white.opacity(0.51)
+        return scheme == .dark ? Color(red:0.065,green:0.09,blue:0.15).opacity(0.30) : Color(red:0.94,green:0.97,blue:1).opacity(0.32)
     }
     private var warning:String {
         if !manager.authorized { return "点此允许系统音频录制，启用应用调音" }
@@ -61,15 +61,23 @@ struct ContentView: View {
     }
     private var space:CGFloat { max(140,heightLimit - (warning.isEmpty ? 72 : 109)) }
 
+    private func navigate(_ next:Page) {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration:0.20)) { page = next }
+    }
+
+    private func slide(_ dx:CGFloat) -> AnyTransition {
+        reduceMotion ? .identity : .offset(x:dx).combined(with:.opacity)
+    }
+
     var body:some View {
         VStack(spacing:0) {
             HStack(spacing:9) {
                 if page != .mixer {
-                    iconButton("chevron.left","返回") { page = .mixer; confirmReset = false }
+                    iconButton("chevron.left","返回") { navigate(.mixer); confirmReset = false }
                 }
-                Text(title).font(.system(size:17,weight:.semibold))
+                Text(title).font(.system(size:17,weight:.semibold)).contentTransition(.opacity)
                 Spacer()
-                if page == .mixer { iconButton("gearshape","设置") { page = .settings } }
+                if page == .mixer { iconButton("gearshape","设置") { navigate(.settings) } }
             }
             .padding(.horizontal,5).frame(height:30).padding(.bottom,11)
             if !warning.isEmpty {
@@ -81,11 +89,13 @@ struct ContentView: View {
                         .padding(.horizontal,10).frame(height:29).background(.orange.opacity(0.22),in:Capsule())
                 }.buttonStyle(.plain).help(warning).padding(.bottom,8)
             }
-            switch page {
-            case .mixer: mixer
-            case .devices: devicePage
-            case .settings: settings
-            }
+            ZStack(alignment:.top) {
+                switch page {
+                case .mixer: mixer.transition(slide(-22))
+                case .devices: devicePage.transition(slide(29))
+                case .settings: VStack(spacing:0) { settings }.transition(slide(29))
+                }
+            }.clipped()
         }
         .padding(14).frame(width:376)
         .background(background,in:RoundedRectangle(cornerRadius:31,style:.continuous))
@@ -106,12 +116,12 @@ struct ContentView: View {
             return manager.currentEndpoint?.port == .bluetooth ? "临时使用蓝牙" : "临时使用其他输出"
         }
         if manager.wiredPriority && manager.wiredDevice != nil { return "有线优先" }
-        return manager.pinnedUID == nil ? "跟随系统" : "已固定"
+        return manager.fixedOutput ? "已固定" : "跟随系统"
     }
     private var master:some View {
         VStack(spacing:12) {
             HStack(spacing:10) {
-                Button { page = .devices } label: {
+                Button { navigate(.devices) } label: {
                     HStack(spacing:10) {
                         Image(systemName:manager.currentEndpoint?.icon ?? "speaker.wave.2.fill")
                             .font(.system(size:20,weight:.medium)).foregroundStyle(.white)
@@ -214,8 +224,12 @@ struct ContentView: View {
             HStack {
                 Text("声音输出").fontWeight(.semibold)
                 Spacer()
-                if !automatic && manager.pinnedUID != nil {
-                    Button("跟随系统") { manager.setOutputDevice(nil) }.buttonStyle(.link)
+                if !automatic, let current = manager.currentEndpoint {
+                    if manager.fixedOutput {
+                        Button("取消固定") { manager.setOutputDevice(nil) }.buttonStyle(.link)
+                    } else {
+                        Button("固定当前设备") { manager.setOutputDevice(current,pin:true) }.buttonStyle(.link)
+                    }
                 }
             }.padding(.horizontal,6).frame(height:18)
             if manager.outputDevices.isEmpty {
@@ -233,7 +247,7 @@ struct ContentView: View {
                     .clipShape(RoundedRectangle(cornerRadius:21,style:.continuous)).surface()
             }
             if resume {
-                Button("恢复有线优先") { manager.setOutputDevice(nil); page = .mixer }
+                Button("恢复有线优先") { manager.setOutputDevice(nil); navigate(.mixer) }
                     .buttonStyle(.bordered).controlSize(.large)
             }
             Text(deviceHint).font(.system(size:12)).foregroundStyle(.primary.opacity(0.8))
@@ -243,14 +257,15 @@ struct ContentView: View {
     private var deviceHint:String {
         if manager.temporaryUID != nil { return "当前为临时选择。设备断开、重新插线或重启软件后恢复有线优先。" }
         if manager.wiredPriority { return "插线时优先使用有线耳机。要临时改用蓝牙，请在此选择。蓝牙断开再连接后仍使用有线。" }
-        return "选择设备可固定输出，设备断开或退出软件后跟随系统。"
+        if manager.fixedOutput { return "正在固定当前设备。要从控制中心切换，请先取消固定。" }
+        return "点选仅切换一次，随后跟随系统。需要持续使用同一设备时，点「固定当前设备」。"
     }
     private func outputRow(_ device:AudioOutputDevice) -> some View {
         let selected = device.id == manager.outputDeviceID
         let pinned = device.uid == manager.pinnedUID
         let port = device.port == .wired ? "3.5 mm" : device.port == .bluetooth ? "蓝牙" : "已连接"
         let detail = selected ? routeState : pinned ? "等待切换" : port
-        return Button { manager.setOutputDevice(device); page = .mixer } label: {
+        return Button { manager.setOutputDevice(device); navigate(.mixer) } label: {
             HStack(spacing:11) {
                 Image(systemName:device.icon).font(.system(size:18)).frame(width:25)
                 VStack(alignment:.leading,spacing:2) {
@@ -258,7 +273,7 @@ struct ContentView: View {
                     Text(detail).font(.system(size:11.5)).foregroundStyle(.secondary)
                 }
                 Spacer()
-                if pinned && !(manager.wiredPriority && manager.wiredDevice != nil) {
+                if pinned && manager.fixedOutput {
                     Image(systemName:"pin.fill").foregroundStyle(.secondary)
                 }
                 if selected { Image(systemName:"checkmark").fontWeight(.bold).foregroundStyle(.blue) }
@@ -321,7 +336,7 @@ struct ContentView: View {
         }.frame(height:min(456,max(120,space-47)))
         Divider().padding(.vertical,8)
         HStack {
-            Text("Unduck Direct 1.5").font(.caption).foregroundStyle(.secondary)
+            Text("Unduck Direct 1.5.1").font(.caption).foregroundStyle(.secondary)
             Spacer()
             Button { NSApp.terminate(nil) } label: { Label("退出", systemImage:"power") }.buttonStyle(.plain)
         }.padding(.horizontal,7).frame(height:26)

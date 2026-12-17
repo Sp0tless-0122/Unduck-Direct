@@ -95,7 +95,7 @@ final class StatusBarController: NSObject {
         hostingView.sizingOptions = [.intrinsicContentSize]
         if #available(macOS 26, *) {
             let glass = NSGlassEffectView()
-            glass.style = .clear
+            glass.style = .regular
             glass.cornerRadius = 31
             glass.contentView = hostingView
             panel.contentView = glass
@@ -167,6 +167,7 @@ final class StatusBarController: NSObject {
         lastContentSize = fitting
         positionPanel(for: fitting)
         panel.makeKeyAndOrderFront(nil)
+        panel.makeFirstResponder(nil)
         panel.invalidateShadow()
         statusItem?.button?.highlight(true)
         installEventMonitors()
@@ -193,7 +194,7 @@ final class StatusBarController: NSObject {
         guard size.width > 1, size.height > 1 else { return }
         guard size != lastContentSize else { return }
         lastContentSize = size
-        if panel.isVisible { positionPanel(for: size) }
+        if panel.isVisible { positionPanel(for: size, animate: true) }
     }
 
     /// SwiftUI state changes update their ideal layout before the next main-run
@@ -213,7 +214,7 @@ final class StatusBarController: NSObject {
 
     /// Keeps the panel's top edge anchored beneath the menu-bar item while its
     /// SwiftUI content grows or collapses.
-    private func positionPanel(for size: CGSize) {
+    private func positionPanel(for size: CGSize, animate: Bool = false) {
         guard let button = statusItem?.button, let buttonWindow = button.window else { return }
         let anchor = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
         var x = anchor.midX - size.width / 2
@@ -224,7 +225,16 @@ final class StatusBarController: NSObject {
             x = min(max(x, bounds.minX), bounds.maxX - size.width)
             y = max(y, bounds.minY)
         }
-        panel.setFrame(NSRect(origin: CGPoint(x: x, y: y), size: size), display: true)
+        let frame = NSRect(origin: CGPoint(x:x,y:y),size:size)
+        if animate && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.20
+                context.timingFunction = CAMediaTimingFunction(name:.easeInEaseOut)
+                panel.animator().setFrame(frame,display:true)
+            }
+        } else {
+            panel.setFrame(frame,display:true)
+        }
     }
 
     private func installEventMonitors() {
