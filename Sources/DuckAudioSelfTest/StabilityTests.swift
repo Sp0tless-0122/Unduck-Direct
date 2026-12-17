@@ -1,3 +1,4 @@
+import CoreAudio
 import Foundation
 import DuckAudioCore
 
@@ -21,6 +22,45 @@ enum StabilityTests {
         check(pin.evaluate(actual:"bt",available:[wired],now:7) == .select(82),"recover choice")
         check(pin.evaluate(actual:"bt",available:[],now:7.2) == .wait,"loss during backoff")
         check(pin.evaluate(actual:"bt",available:[],now:9) == .disconnected && pin.uid == nil,"real unplug")
+        let jack = AudioOutputDevice(id:84,name:"外置耳机",uid:"jack",port:.wired)
+        let bt = AudioOutputDevice(id:96,name:"耳机",uid:"bt",port:.bluetooth)
+        let speaker = AudioOutputDevice(id:75,name:"Mac",uid:"sp")
+        let all = [bt,speaker,jack]
+        var policy = OutputPolicy()
+        check(policy.evaluate(actual:"bt",available:all,now:0) == .select(84),"wired at login")
+        check(policy.evaluate(actual:"jack",available:all,now:0.2) == .matched,"no redundant output write")
+        check(policy.evaluate(actual:"bt",available:all,now:1) == .select(84),"automatic switch back")
+        policy.choose(bt)
+        check(policy.evaluate(actual:"jack",available:all,now:2) == .select(96),"manual bluetooth")
+        check(policy.evaluate(actual:"bt",available:[],now:2.1) == .wait && policy.temporaryUID == "bt","empty list during negotiation")
+        check(policy.evaluate(actual:"bt",available:all,now:2.2) == .matched,"temporary choice survives refresh")
+        check(policy.evaluate(actual:"bt",available:[jack,speaker],now:2.3) == .select(84),"disconnected while default stale")
+        check(policy.evaluate(actual:"bt",available:all,now:3) == .select(84) && policy.temporaryUID == nil,"reconnect stays wired")
+        policy.choose(bt)
+        check(policy.evaluate(actual:"bt",available:[bt,speaker],now:4) == .follow && policy.uid == nil,"unplug cancels exception")
+        check(policy.evaluate(actual:"bt",available:all,now:5) == .select(84),"reinsert")
+        policy.choose(bt)
+        policy.choose(nil)
+        check(policy.evaluate(actual:"bt",available:all,now:5.2) == .select(84),"explicit resume")
+        policy.setPriority(false)
+        check(policy.evaluate(actual:"bt",available:all,now:6) == .follow,"disabled follows system")
+        policy.choose(bt)
+        check(policy.evaluate(actual:"jack",available:all,now:7) == .select(96) && policy.temporaryUID == nil,"legacy pin")
+        policy.setPriority(true)
+        check(policy.evaluate(actual:"bt",available:all,now:7.2) == .select(84),"reenable")
+        let newJack = AudioOutputDevice(id:100,name:"renamed",uid:"jack",port:.wired)
+        check(policy.evaluate(actual:"bt",available:[bt,newJack],now:8) == .select(100),"new HAL number")
+        var restarted = OutputPolicy(enabled:false)
+        check(restarted.evaluate(actual:"bt",available:all,now:8) == .follow,"disabled after restart")
+        func testPort(_ transport:UInt32, _ source:String, _ connected:UInt32? = nil) -> Bool {
+            SystemVolume.isHeadphonePort(transport:transport,uid:"BuiltInHeadphoneOutputDevice",
+                source:FourCC.make(source),jack:connected,terminals:[770])
+        }
+        check(testPort(kAudioDeviceTransportTypeBuiltIn,"hdpn"),"real headphone source")
+        check(!testPort(kAudioDeviceTransportTypeBuiltIn,"ispk"),"internal speaker")
+        check(!testPort(kAudioDeviceTransportTypeBuiltIn,"hdpn",0),"unplugged jack")
+        check(!testPort(kAudioDeviceTransportTypeUSB,"hdpn"),"exclude USB")
+        check(!testPort(kAudioDeviceTransportTypeBluetooth,"hdpn"),"exclude bluetooth")
         var call = CallDetection()
         check(!call.update(input:nil,routeChanged:true,now:0),"no false start")
         check(call.update(input:true,routeChanged:false,now:1),"real start")

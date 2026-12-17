@@ -58,7 +58,7 @@ private struct Identity {
     var modeChanged: ((MixSession.Control, Bool, Bool) -> Void)?
     private let control = DispatchQueue(label:"local.unduck.direct.control",qos:.userInitiated)
     private lazy var engine = PerAppTapEngine(verifyCopies:true,controlQueue:control)
-    private lazy var events = AudioEvents { [weak self] in self?.wake(after:0.025) }
+    private lazy var events = AudioEvents { [weak self] in self?.scanAfter = 0; self?.wake(after:0.025) }
     private var wakeup:Task<Void,Never>?
     private var wakeTime = Double.infinity
     private var detection = CallDetection()
@@ -98,7 +98,17 @@ private struct Identity {
     private var currentOutput: [AudioObjectID:String] = [:]
     private var currentDevice: AudioDeviceID = 0
     private var currentUID: String?
-    private var outputChoice = OutputChoice()
+    private var outputChoice: OutputPolicy
+    @Published private(set) var wiredPriority: Bool
+    @Published private(set) var temporaryUID: String?
+    var wiredDevice: AudioOutputDevice? { outputDevices.first { $0.port == .wired } }
+    var currentEndpoint: AudioOutputDevice? { outputDevices.first { $0.id == outputDeviceID } }
+    var rateLabel: String {
+        guard let rate = liveStream?.rate else { return "" }
+        return (rate / 1000).formatted(.number.precision(.fractionLength(0...2))) + " kHz"
+    }
+    private var scanAfter = 0.0
+    private var temporaryEndpoint: AudioOutputDevice?
     private var routeListener: AudioObjectPropertyListenerBlock?
     private var verifyOutput: Task<Void,Never>?
     private var noticeExpiry = Date.distantPast
@@ -118,6 +128,9 @@ private struct Identity {
             guard let data = UserDefaults.standard.data(forKey:key) else { return fallback }
             return (try? JSONDecoder().decode(T.self,from:data)) ?? fallback
         }
+        let prefer = store.object(forKey:"PreferBuiltInHeadphones") as? Bool ?? true
+        wiredPriority = prefer
+        outputChoice = OutputPolicy(enabled:prefer)
         session = MixSession(restoring: store)
         rules = load("Rules", CallRule.presets)
         favorites = load("Pins", Set<String>())
@@ -139,13 +152,6 @@ private struct Identity {
         }
         if AudioObjectAddPropertyListenerBlock(hardware,&outputAddress,.main,listener) == noErr {
             routeListener = listener
-        }
-        // The updater may explicitly retain a wired headset already in use.
-        if CommandLine.arguments.contains("--keep-wired"),
-           let wired = SystemVolume.outputDevices().first(where: { $0.id == SystemVolume.defaultOutputDevice() && $0.icon == "headphones" }) {
-            outputChoice.choose(wired.uid)
-            pinnedUID = wired.uid
-            log.notice("Wired output selected at launch")
         }
         poll()
         if AudioConsent.status() == 2 { AudioConsent.request() }
@@ -174,6 +180,7 @@ private struct Identity {
     }
     func menuDidOpen() {
         visible = true
+        scanAfter = 0
         lastCheck = .distantPast
         refreshLogin()
         poll()
@@ -220,17 +227,17 @@ private struct Identity {
                 }
             }
         }
+        let time = now
+        let before = SystemVolume.defaultOutputDevice()
+        let (device,uid) = resolveOutput()
         guard let processes = try? AudioProcessProbe.allProcesses() else {
             issue = "读取音频状态失败，正在重试"
             report()
             refreshNeeded = true
             return
         }
-        let time = now
-        let before = SystemVolume.defaultOutputDevice()
-        let (device,uid) = resolveOutput()
         let format = DeviceStream.read(device)
-        events.observe(processes,device:device)
+        events.observe(processes,device:device,outputs:outputDevices)
         let changed = device != currentDevice || uid != currentUID || format != liveStream
         let moving = changed || before != device || (pinnedUID != nil && pinnedUID != uid)
         if changed {
@@ -351,7 +358,7 @@ private struct Identity {
     }
 
     private func report() {
-        let message = "pinned=\(pinnedUID != nil) daily=\(session.daily.count) calls=\(session.calls.count) outputs=\(currentOutput.count) permission=\(authorized) login=\(launchAtLogin) call=\(session.active) override=\(session.control.rawValue) taps=\(engine.activeIDs.count) fade=\(returning) error=\(!issue.isEmpty)"
+        let message = "wired=\(wiredPriority) jack=\(wiredDevice != nil) temporary=\(temporaryUID != nil) pinned=\(pinnedUID != nil) daily=\(session.daily.count) calls=\(session.calls.count) outputs=\(currentOutput.count) permission=\(authorized) login=\(launchAtLogin) call=\(session.active) override=\(session.control.rawValue) taps=\(engine.activeIDs.count) fade=\(returning) error=\(!issue.isEmpty)"
         guard message != previousReport else { return }
         previousReport = message
         log.notice("\(message,privacy:.public)")
@@ -360,7 +367,6 @@ private struct Identity {
     private func updatePanel(_ info: [String:Identity]) {
         outputDeviceID = currentDevice
         outputDeviceName = SystemVolume.deviceName()
-        if outputChoice.uid == nil { outputDevices = SystemVolume.outputDevices() }
         systemMuted = SystemVolume.isMuted()
         volumeWritable = SystemVolume.canSetVolume(currentDevice)
         muteWritable = SystemVolume.canMute(currentDevice)
@@ -555,11 +561,18 @@ private struct Identity {
         if let actual = SystemVolume.volume() { systemVolume = Double(actual) }
         wake(after:0.08)
     }
+    func setWiredPriority(_ enabled: Bool) {
+        wiredPriority = enabled
+        store.set(enabled,forKey:"PreferBuiltInHeadphones")
+        outputChoice.setPriority(enabled)
+        setOutputDevice(nil)
+    }
+
     func setOutputDevice(_ device: AudioOutputDevice?) {
         verifyOutput?.cancel()
-        outputChoice.choose(device?.uid)
-        pinnedUID = device?.uid
+        outputChoice.choose(device)
         outputNotice = ""
+        scanAfter = 0
         poll()
     }
 
@@ -572,16 +585,28 @@ private struct Identity {
         var device = SystemVolume.defaultOutputDevice()
         var key = SystemVolume.uid(of:device)
         if !outputNotice.isEmpty && Date() > noticeExpiry { outputNotice = "" }
-        guard let wanted = outputChoice.uid else { return (device,key) }
-        // In steady state (including a closed panel) only compare stable identifiers.
-        if !visible && key == wanted {
-            _ = outputChoice.evaluate(actual:key,available:[],now:ProcessInfo.processInfo.systemUptime)
+        let time = now
+        if time >= scanAfter || key != currentUID || device != currentDevice || outputChoice.uid != nil && outputChoice.uid != key {
+            let endpoints = SystemVolume.outputDevices()
+            if endpoints != outputDevices { outputDevices = endpoints }
+            scanAfter = time + 1.2
+        }
+        // During a headset profile change, never write to a device that
+        // currently has no output stream. Wait for disconnect or reappearance.
+        if let previous = temporaryEndpoint, previous.uid == outputChoice.temporaryUID,
+           wiredDevice != nil, !outputDevices.contains(where:{ $0.uid == previous.uid }),
+           SystemVolume.isStillConnected(previous) {
             return (device,key)
         }
-        let endpoints = SystemVolume.outputDevices()
-        if visible && endpoints != outputDevices { outputDevices = endpoints }
-        switch outputChoice.evaluate(actual:key,available:endpoints,now:ProcessInfo.processInfo.systemUptime) {
+        let decision = outputChoice.evaluate(actual:key,available:outputDevices,now:time)
+        if let temp = outputChoice.temporaryUID {
+            if let dev = outputDevices.first(where:{ $0.uid == temp }) { temporaryEndpoint = dev }
+        } else { temporaryEndpoint = nil }
+        if pinnedUID != outputChoice.uid { pinnedUID = outputChoice.uid }
+        if temporaryUID != outputChoice.temporaryUID { temporaryUID = outputChoice.temporaryUID }
+        switch decision {
         case .select(let id):
+            guard let wanted = outputChoice.uid else { break }
             let status = SystemVolume.setDefaultOutputDevice(id,expectedUID:wanted)
             device = SystemVolume.defaultOutputDevice()
             key = SystemVolume.uid(of:device)
@@ -601,7 +626,7 @@ private struct Identity {
             log.notice("Output conflict, retaining choice")
             notice("设备切换冲突，保留选择并稍后重试")
         case .matched:
-            if !outputNotice.isEmpty { outputNotice = "" }
+            if outputNotice.hasPrefix("切换未成功") || outputNotice.hasPrefix("设备切换冲突") { outputNotice = "" }
         case .follow, .wait: break
         }
         return (device,key)

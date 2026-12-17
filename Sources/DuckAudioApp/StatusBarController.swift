@@ -63,7 +63,6 @@ final class DuckAudioAppDelegate: NSObject, NSApplicationDelegate {
 final class StatusBarController: NSObject {
     private let manager: EngineManager
     private let panel: NSPanel
-    private let container = NSView()
     private let hostingView: FirstMouseHostingView<MenuBarPanelRoot>
     private var statusItem: NSStatusItem?
     private var eventMonitors: [Any] = []
@@ -75,7 +74,7 @@ final class StatusBarController: NSObject {
         self.manager = manager
 
         hostingView = FirstMouseHostingView(
-            rootView: MenuBarPanelRoot(manager: manager, sessionID: UUID())
+            rootView: MenuBarPanelRoot(manager: manager, sessionID: UUID(), isActive: false)
         )
 
         panel = KeyablePanel(
@@ -92,28 +91,26 @@ final class StatusBarController: NSObject {
         panel.isReleasedWhenClosed = false
         panel.hidesOnDeactivate = false
         panel.animationBehavior = .none
-        panel.appearance = NSAppearance(named: .darkAqua)
-
-        container.wantsLayer = true
-        container.layer?.cornerRadius = 26
-        container.layer?.cornerCurve = .continuous
-        container.layer?.masksToBounds = true
-        container.layer?.borderWidth = 1
-        container.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
-
-        let blur = NSVisualEffectView()
-        blur.material = .hudWindow
-        blur.blendingMode = .behindWindow
-        blur.state = .active
-        blur.frame = container.bounds
-        blur.autoresizingMask = [.width, .height]
-        container.addSubview(blur)
-
-        hostingView.frame = container.bounds
         hostingView.autoresizingMask = [.width, .height]
         hostingView.sizingOptions = [.intrinsicContentSize]
-        container.addSubview(hostingView)
-        panel.contentView = container
+        if #available(macOS 26, *) {
+            let glass = NSGlassEffectView()
+            glass.style = .clear
+            glass.cornerRadius = 31
+            glass.contentView = hostingView
+            panel.contentView = glass
+        } else {
+            let blur = NSVisualEffectView()
+            blur.material = .popover
+            blur.blendingMode = .behindWindow
+            blur.state = .active
+            blur.wantsLayer = true
+            blur.layer?.cornerRadius = 31
+            blur.layer?.cornerCurve = .continuous
+            blur.layer?.masksToBounds = true
+            blur.addSubview(hostingView)
+            panel.contentView = blur
+        }
 
         super.init()
 
@@ -154,11 +151,12 @@ final class StatusBarController: NSObject {
         guard statusItem?.button?.window != nil else { return }
 
         // Recreate the view identity each time so temporary UI state (Settings
-        // and open accordion menus) always resets when the panel reopens.
+        // and device selection) always resets when the panel reopens.
         hostingView.rootView = MenuBarPanelRoot(
             manager: manager,
             sessionID: UUID(),
             isActive: true,
+            heightLimit: (statusItem?.button?.window?.screen?.visibleFrame.height ?? 750) - 30,
             onLayoutChange: { [weak self] in self?.requestContentSizeUpdate() }
         )
         manager.menuDidOpen()
@@ -246,6 +244,7 @@ final class StatusBarController: NSObject {
             matching: [.leftMouseDown, .rightMouseDown, .keyDown],
             handler: { [weak self] event in
                 guard let self else { return event }
+                if NSApp.modalWindow != nil { return event }
                 if event.type == .keyDown {
                     if event.keyCode == 53 { self.closePanel(); return nil }
                     return event
@@ -282,31 +281,23 @@ private final class FirstMouseHostingView<Content: View>: NSHostingView<Content>
 private struct MenuBarPanelRoot: View {
     @ObservedObject var manager: EngineManager
     let sessionID: UUID
-    /// False while the panel is closed. Ordering an `NSPanel` out does not stop
-    /// its hosting view from laying out: the mixer's `EQBars` use
-    /// `TimelineView(.animation)`, so the whole panel was re-running a full
-    /// SwiftUI layout pass every display frame while nobody could see it. That
-    /// burned ~20% CPU continuously and added needless scheduling pressure to
-    /// the audio render queues. Swapping in an inert view stops it dead.
-    var isActive: Bool = true
+    var isActive: Bool
+    var heightLimit: CGFloat = 650
     var onLayoutChange: () -> Void = {}
 
     var body: some View {
         if isActive {
             activeBody
         } else {
-            Color.clear.frame(width: 360, height: 1)
+            Color.clear.frame(width: 376, height: 1)
         }
     }
 
     private var activeBody: some View {
-        ContentView(manager: manager, onLayoutChange: onLayoutChange)
+        ContentView(manager: manager, heightLimit: heightLimit, onLayoutChange: onLayoutChange)
             .id(sessionID)
             // The hosting view is otherwise allowed to compress this VStack to
-            // the panel's previous height. Keeping its ideal vertical size lets
-            // the fitting-size callback grow the actual NSPanel when an accordion
-            // opens, instead of pushing the header above the clipped window.
+            // the panel's previous height. Always measure its ideal height.
             .fixedSize(horizontal: false, vertical: true)
-            .preferredColorScheme(.dark)
     }
 }

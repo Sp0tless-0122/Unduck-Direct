@@ -56,3 +56,45 @@ public struct OutputChoice: Sendable {
         return .select(device.id)
     }
 }
+
+/// Resolves connection-scoped user choices before applying OutputChoice's
+/// bounded retries. Only "enabled" belongs in preferences.
+public struct OutputPolicy: Sendable {
+    public private(set) var enabled: Bool
+    public private(set) var wiredUID: String?
+    public private(set) var temporaryUID: String?
+    private var choice = OutputChoice()
+    public var uid: String? { choice.uid }
+    public init(enabled: Bool = true) { self.enabled = enabled }
+
+    public mutating func setPriority(_ on: Bool) {
+        enabled = on
+        choose(nil)
+    }
+
+    public mutating func choose(_ device: AudioOutputDevice?) {
+        temporaryUID = nil
+        if enabled, let wiredUID {
+            if let device, device.uid != wiredUID { temporaryUID = device.uid }
+            choice.choose(temporaryUID ?? wiredUID)
+        } else {
+            choice.choose(device?.uid)
+        }
+    }
+
+    public mutating func evaluate(actual: String?, available: [AudioOutputDevice],
+                                  now: TimeInterval) -> OutputChoice.Decision {
+        // An empty HAL snapshot can be an in-progress refresh, not a disconnect.
+        guard !available.isEmpty else { return .wait }
+        let wire = available.first { $0.port == .wired }?.uid
+        let changed = wire != wiredUID
+        wiredUID = wire
+        if enabled {
+            // A valid list without the manually chosen device ends its exception
+            // even when the default output property still points to its old UID.
+            let lost = temporaryUID.map { key in !available.contains { $0.uid == key } } ?? false
+            if changed || lost { choose(nil) }
+        }
+        return choice.evaluate(actual:actual,available:available,now:now)
+    }
+}

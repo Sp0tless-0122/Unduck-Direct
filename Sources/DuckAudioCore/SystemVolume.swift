@@ -6,9 +6,11 @@ public struct AudioOutputDevice: Identifiable, Equatable, Sendable {
     public let id: AudioDeviceID
     public let name: String
     public let uid: String
+    public enum Port: Sendable { case wired, bluetooth, builtIn, other }
+    public let port: Port
     public let icon: String
-    public init(id: AudioDeviceID, name: String, uid: String, icon: String = "speaker.wave.2") {
-        self.id = id; self.name = name; self.uid = uid; self.icon = icon
+    public init(id: AudioDeviceID, name: String, uid: String, icon: String = "speaker.wave.2", port: Port = .other) {
+        self.id = id; self.name = name; self.uid = uid; self.icon = icon; self.port = port
     }
 }
 
@@ -78,6 +80,32 @@ public enum SystemVolume {
         return h != 0
     }
 
+    private static func property(_ id: AudioObjectID, _ selector: UInt32,
+                                 _ scope: UInt32 = kAudioObjectPropertyScopeGlobal) -> UInt32? {
+        let a = addr(selector, scope)
+        guard CoreAudioProperty.hasProperty(objectID: id, address: a) else { return nil }
+        return try? CoreAudioProperty.readUInt32(objectID: id, address: a)
+    }
+
+    // Only consider a built-in output. Some Macs publish a dedicated endpoint,
+    // others expose a source selector. A localized display name is not an ID.
+    public static func isHeadphonePort(transport: UInt32, uid: String, source: UInt32?,
+                                       jack: UInt32?, terminals: [UInt32]) -> Bool {
+        guard transport == kAudioDeviceTransportTypeBuiltIn, jack != 0,
+              source != FourCC.make("ispk") else { return false }
+        return source == FourCC.make("hdpn") || uid.lowercased().contains("headphone")
+            || terminals.contains(kAudioStreamTerminalTypeHeadphones) || terminals.contains(0x0302)
+    }
+
+    /// A live endpoint can temporarily lose its streams while negotiating a
+    /// Bluetooth profile. Such a gap is not a new user connection.
+    public static func isStillConnected(_ endpoint: AudioOutputDevice) -> Bool {
+        guard uid(of:endpoint.id) == endpoint.uid,
+              property(endpoint.id,kAudioDevicePropertyDeviceIsAlive) == 1 else { return false }
+        return ((try? CoreAudioProperty.readAudioObjectIDs(objectID:system,
+            address:addr(kAudioHardwarePropertyDevices))) ?? []).contains(endpoint.id)
+    }
+
     /// Real, user-selectable output devices — matches what macOS Sound settings
     /// lists (built-in, AirPods, USB/HDMI…). Hides virtual/aggregate/loopback
     /// drivers (NoMachine, BlackHole, our own private aggregate, etc.).
@@ -87,7 +115,7 @@ public enum SystemVolume {
         guard AudioObjectGetPropertyDataSize(system, &a, 0, nil, &size) == noErr else { return [] }
         let count = Int(size) / MemoryLayout<AudioDeviceID>.size
         var ids = [AudioDeviceID](repeating: 0, count: count)
-        guard AudioObjectGetPropertyData(system, &a, 0, nil, &size, &ids) == noErr else { return [] }
+        guard count > 0, AudioObjectGetPropertyData(system, &a, 0, nil, &size, &ids) == noErr else { return [] }
 
         let hiddenTransports: Set<UInt32> = [
             kAudioDeviceTransportTypeVirtual,
@@ -95,21 +123,29 @@ public enum SystemVolume {
             kAudioDeviceTransportTypeAutoAggregate
         ]
         return ids.compactMap { dev in
-            guard hasOutput(dev), !isHidden(dev),
-                  !hiddenTransports.contains(transportType(dev)),
+            let transport = transportType(dev)
+            guard !hiddenTransports.contains(transport), hasOutput(dev), !isHidden(dev),
+                  property(dev,kAudioDevicePropertyDeviceIsAlive) != 0,
                   let n = name(of: dev), let key = uid(of:dev), !key.isEmpty else { return nil }
             let icon: String
-            switch transportType(dev) {
+            var port: AudioOutputDevice.Port = .other
+            switch transport {
             case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE:
+                port = .bluetooth
                 icon = "antenna.radiowaves.left.and.right"
             case kAudioDeviceTransportTypeBuiltIn:
-                let jack = key.lowercased().contains("headphone") || n.contains("耳机") || n.lowercased().contains("headphone")
+                let out = kAudioObjectPropertyScopeOutput
+                let terminals = StreamShape.streams(dev, scope:out).compactMap { property($0,kAudioStreamPropertyTerminalType) }
+                let jack = isHeadphonePort(transport:transport,uid:key,
+                    source:property(dev,kAudioDevicePropertyDataSource,out),
+                    jack:property(dev,kAudioDevicePropertyJackIsConnected,out),terminals:terminals)
+                port = jack ? .wired : .builtIn
                 icon = jack ? "headphones" : "laptopcomputer"
             case kAudioDeviceTransportTypeAirPlay: icon = "airplayaudio"
             case kAudioDeviceTransportTypeUSB: icon = "cable.connector"
             default: icon = "speaker.wave.2"
             }
-            return AudioOutputDevice(id: dev, name: n, uid:key, icon:icon)
+            return AudioOutputDevice(id: dev, name: n, uid:key, icon:icon, port:port)
         }
     }
 
