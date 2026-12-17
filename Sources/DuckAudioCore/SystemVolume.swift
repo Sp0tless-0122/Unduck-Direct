@@ -5,7 +5,11 @@ import Foundation
 public struct AudioOutputDevice: Identifiable, Equatable, Sendable {
     public let id: AudioDeviceID
     public let name: String
-    public init(id: AudioDeviceID, name: String) { self.id = id; self.name = name }
+    public let uid: String
+    public let icon: String
+    public init(id: AudioDeviceID, name: String, uid: String, icon: String = "speaker.wave.2") {
+        self.id = id; self.name = name; self.uid = uid; self.icon = icon
+    }
 }
 
 /// Reads/sets the real macOS system output volume + device name — for the
@@ -25,6 +29,11 @@ public enum SystemVolume {
         var a = addr(kAudioHardwarePropertyDefaultOutputDevice)
         AudioObjectGetPropertyData(system, &a, 0, nil, &size, &dev)
         return dev
+    }
+
+    public static func uid(of id: AudioDeviceID) -> String? {
+        guard id != kAudioObjectUnknown else { return nil }
+        return try? CoreAudioProperty.readCFString(objectID:id, address:addr(kAudioDevicePropertyDeviceUID))
     }
 
     public static func deviceName() -> String {
@@ -88,16 +97,28 @@ public enum SystemVolume {
         return ids.compactMap { dev in
             guard hasOutput(dev), !isHidden(dev),
                   !hiddenTransports.contains(transportType(dev)),
-                  let n = name(of: dev) else { return nil }
-            return AudioOutputDevice(id: dev, name: n)
+                  let n = name(of: dev), let key = uid(of:dev), !key.isEmpty else { return nil }
+            let icon: String
+            switch transportType(dev) {
+            case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE:
+                icon = "antenna.radiowaves.left.and.right"
+            case kAudioDeviceTransportTypeBuiltIn:
+                let jack = key.lowercased().contains("headphone") || n.contains("耳机") || n.lowercased().contains("headphone")
+                icon = jack ? "headphones" : "laptopcomputer"
+            case kAudioDeviceTransportTypeAirPlay: icon = "airplayaudio"
+            case kAudioDeviceTransportTypeUSB: icon = "cable.connector"
+            default: icon = "speaker.wave.2"
+            }
+            return AudioOutputDevice(id: dev, name: n, uid:key, icon:icon)
         }
     }
 
     /// Switch the macOS default output device (so audio actually moves there).
-    public static func setDefaultOutputDevice(_ id: AudioDeviceID) {
+    @discardableResult public static func setDefaultOutputDevice(_ id: AudioDeviceID, expectedUID: String) -> OSStatus {
+        guard uid(of:id) == expectedUID, hasOutput(id) else { return kAudioHardwareBadDeviceError }
         var a = addr(kAudioHardwarePropertyDefaultOutputDevice)
         var dev = id
-        AudioObjectSetPropertyData(system, &a, 0, nil, UInt32(MemoryLayout<AudioDeviceID>.size), &dev)
+        return AudioObjectSetPropertyData(system, &a, 0, nil, UInt32(MemoryLayout<AudioDeviceID>.size), &dev)
     }
 
     /// Current system output volume (0…1), or nil if the device has no volume.

@@ -130,6 +130,7 @@ public final class PerAppTapEngine: @unchecked Sendable {
         let output = try AudioDeviceProbe.defaultOutputDeviceInfo()
         guard let outputUID = output.uid else { throw ReplayProbeError.missingOutputDeviceUID }
         if !inCall || outputDeviceID != output.id { releaseProtection() }
+        let idChanged = outputDeviceID != output.id
         outputDeviceID = output.id
 
         let me = (try? AudioProcessProbe.currentProcessObjectID()) ?? kAudioObjectUnknown
@@ -160,7 +161,7 @@ public final class PerAppTapEngine: @unchecked Sendable {
         let desiredProcesses = prioritized.filter { selected[$0.objectID] != nil }
         let desiredIDs = Set(desiredProcesses.map(\.objectID))
 
-        let deviceChanged = self.outputDeviceUID != nil && self.outputDeviceUID != outputUID
+        let deviceChanged = idChanged || self.outputDeviceUID != outputUID
         self.outputDeviceUID = outputUID
 
         let existing = lock.withLock { pipelines }

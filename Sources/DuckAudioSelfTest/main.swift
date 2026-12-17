@@ -6,6 +6,29 @@ import Foundation
 struct DuckAudioSelfTest {
     static func main() {
         var failures: [String] = []
+        var pin = OutputChoice()
+        let jack = AudioOutputDevice(id:82, name:"外置耳机",uid:"jack")
+        let bt = AudioOutputDevice(id:91, name:"蓝牙",uid:"bt")
+        let both = [jack, bt]
+        expect(pin.evaluate(actual:"bt", available:both, now:0) == .follow, "system follow by default", failures:&failures)
+        pin.choose("jack")
+        expect(pin.evaluate(actual:"bt",available:both,now:0) == .select(82), "explicit wired", failures:&failures)
+        expect(pin.evaluate(actual:"bt",available:both,now:0.1) == .wait, "asynchronous property", failures:&failures)
+        expect(pin.evaluate(actual:"jack",available:both,now:0.2) == .matched, "no redundant write", failures:&failures)
+        expect(pin.evaluate(actual:"bt",available:both,now:0.8) == .select(82), "recover Bluetooth takeover", failures:&failures)
+        let changed = [AudioOutputDevice(id:82,name:"蓝牙",uid:"bt"),AudioOutputDevice(id:92,name:"有线",uid:"jack")]
+        expect(pin.evaluate(actual:"bt",available:changed,now:3) == .select(92), "UID survives identifier reuse", failures:&failures)
+        expect(pin.evaluate(actual:"bt",available:[bt],now:4) == .wait, "brief disappearance", failures:&failures)
+        expect(pin.evaluate(actual:"bt",available:[bt],now:5.5) == .disconnected && pin.uid == nil, "unplug", failures:&failures)
+        pin.choose("jack")
+        for n in 0..<5 {
+            expect(pin.evaluate(actual:"bt",available:both,now:Double(n)) == .select(82), "retry",failures:&failures)
+        }
+        expect(pin.evaluate(actual:"bt",available:both,now:6) == .conflict && pin.uid == nil, "avoid endless switching", failures:&failures)
+        pin.choose("bt")
+        expect(pin.evaluate(actual:"jack",available:both,now:8) == .select(91), "new selection wins",failures:&failures)
+        pin.choose(nil)
+        expect(pin.evaluate(actual:"jack",available:both,now:9) == .follow, "release manually",failures:&failures)
         var session = MixSession()
         let wechat = MixSetting(enabled: true, volume: 0.3)
         session.set(wechat, key: "wx")

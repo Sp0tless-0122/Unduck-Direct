@@ -1,3 +1,4 @@
+import CoreAudio
 import SwiftUI
 import AppKit
 import DuckAudioCore
@@ -180,7 +181,7 @@ struct MasterRow: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                Text("输出").font(.system(size: 9, weight: .heavy)).tracking(0.8)
+                Text(manager.pinnedUID == nil ? "输出" : (manager.outputDevices.first { $0.id == manager.outputDeviceID }?.uid == manager.pinnedUID ? "已固定" : "切换中")).font(.system(size: 9, weight: .heavy)).tracking(0.8)
                     .foregroundStyle(Theme.teal2)
                     .padding(.horizontal, 7).padding(.vertical, 3)
                     .background(RoundedRectangle(cornerRadius: 6).fill(Theme.teal.opacity(0.14)))
@@ -210,6 +211,76 @@ struct MasterRow: View {
 }
 
 
+/// The checkmark always tracks the actual HAL default. The pin is the user's choice.
+struct OutputPicker: View {
+    let devices: [AudioOutputDevice]
+    let current: AudioDeviceID
+    let pinned: String?
+    let choose: (AudioOutputDevice?) -> Void
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("播放设备").font(.system(size:12,weight:.semibold)).foregroundStyle(Theme.ink2)
+                Spacer()
+                Button { choose(nil) } label: {
+                    HStack(spacing:4) {
+                        Image(systemName: pinned == nil ? "checkmark.circle.fill" : "arrow.triangle.2.circlepath")
+                        Text("跟随系统")
+                    }
+                    .font(.system(size:11,weight:.semibold))
+                    .foregroundStyle(pinned == nil ? Theme.teal2 : Theme.ink)
+                    .padding(.horizontal,8).frame(height:23)
+                    .background(.white.opacity(0.065),in:Capsule())
+                }.buttonStyle(.plain).help("取消固定，允许 macOS 自动切换输出")
+            }
+            .padding(.horizontal,8).frame(height:32)
+            Rectangle().fill(Theme.hair).frame(height:1).padding(.horizontal,8).padding(.vertical,4)
+            if devices.isEmpty {
+                Text("正在查找播放设备…").foregroundStyle(Theme.ink2).frame(height:36)
+            } else {
+                ScrollView {
+                    VStack(spacing:2) {
+                        ForEach(devices,id:\.uid) { dev in
+                            row(dev)
+                        }
+                    }
+                }
+                .frame(height:min(CGFloat(devices.count)*38-2,112))
+            }
+        }
+        .padding(7)
+        .frame(maxWidth:.infinity)
+        .background(RoundedRectangle(cornerRadius:15,style:.continuous)
+            .fill(LinearGradient(colors:[Theme.teal.opacity(0.09),Theme.teal.opacity(0.025)],startPoint:.top,endPoint:.bottom)))
+        .overlay(RoundedRectangle(cornerRadius:15,style:.continuous).strokeBorder(Theme.teal.opacity(0.32),lineWidth:1))
+    }
+
+    private func row(_ device: AudioOutputDevice) -> some View {
+        let selected = current == device.id
+        let fixed = pinned == device.uid
+        return Button { choose(device) } label: {
+            HStack(spacing:9) {
+                Image(systemName:device.icon).frame(width:20)
+                    .foregroundStyle(selected ? Theme.teal2 : Theme.ink2)
+                Text(device.name).font(.system(size:13,weight:selected ? .semibold : .medium))
+                    .lineLimit(1).truncationMode(.middle)
+                Spacer(minLength:4)
+                if fixed {
+                    Image(systemName:"pin.fill").font(.system(size:11)).foregroundStyle(Theme.teal2)
+                }
+                if selected {
+                    Image(systemName:"checkmark").font(.system(size:13,weight:.bold)).foregroundStyle(Theme.teal2)
+                }
+            }.padding(.horizontal,10).frame(height:36)
+                .background(selected ? Theme.teal.opacity(0.14) : Color.clear,in:RoundedRectangle(cornerRadius:9))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(device.name + (selected ? "，当前输出" : "") + (fixed ? "，已固定" : ""))
+        .help("优先使用" + device.name + "，断开连接后跟随系统")
+    }
+}
+
 struct ContentView: View {
     @ObservedObject var manager: EngineManager
     var onLayoutChange: () -> Void
@@ -221,6 +292,7 @@ struct ContentView: View {
     private var accent: Color { mode != .automatic ? Theme.gold : active ? Theme.green : Theme.teal2 }
     private var detail: String {
         if !manager.authorized { return "未授权 · 点此允许系统音频录制" }
+        if !manager.outputNotice.isEmpty { return manager.outputNotice }
         if !manager.issue.isEmpty { return manager.issue }
         if manager.returning { return "正在恢复日常音量…" }
         if mode == .off { return "本次已关闭 · 挂断后恢复自动识别" }
@@ -259,6 +331,7 @@ struct ContentView: View {
         .environment(\.colorScheme,.dark)
         .onChange(of:settings) { _,_ in onLayoutChange() }
         .onChange(of:devices) { _,_ in onLayoutChange() }
+        .onChange(of:manager.outputDevices.count) { _,_ in onLayoutChange() }
         .onChange(of:manager.apps.count) { _,_ in onLayoutChange() }
         .onChange(of:manager.rules.count) { _,_ in onLayoutChange() }
     }
@@ -286,14 +359,11 @@ struct ContentView: View {
             }.help(detail)
             MasterRow(manager:manager,deviceMenuOpen:devices,onDeviceTap:{ devices.toggle() })
             if devices {
-                ScrollView {
-                    ForEach(manager.outputDevices) { dev in
-                        Button { manager.setOutputDevice(dev.id); devices = false } label: {
-                            HStack { Text(dev.name); Spacer(); if dev.id == manager.outputDeviceID { Image(systemName:"checkmark") } }
-                                .padding(6).contentShape(Rectangle())
-                        }
-                    }
-                }.frame(height: min(94,CGFloat(manager.outputDevices.count)*34))
+                OutputPicker(devices:manager.outputDevices,current:manager.outputDeviceID,
+                             pinned:manager.pinnedUID) { choice in
+                    manager.setOutputDevice(choice)
+                    devices = false
+                }
             }
             HStack {
                 Text(active ? "应用音量 · 仅本次通话" : "应用音量").font(.system(size:12,weight:.bold))
@@ -318,7 +388,7 @@ struct ContentView: View {
                             ChannelRow(manager:manager,app:app)
                         }
                     }
-                }.frame(height:min(devices ? 148 : 302,CGFloat(manager.apps.count)*76-6))
+                }.frame(height:min(devices ? 146 : 302,CGFloat(manager.apps.count)*76-6))
             }
         }
     }

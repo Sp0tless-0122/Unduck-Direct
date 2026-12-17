@@ -63,6 +63,16 @@ private struct Identity {
     private var fade: Task<Void,Never>?
     private var currentOutput: [AudioObjectID:String] = [:]
     private var currentDevice: AudioDeviceID = 0
+    private var currentUID: String?
+    private var outputChoice = OutputChoice()
+    private var routeListener: AudioObjectPropertyListenerBlock?
+    private var verifyOutput: Task<Void,Never>?
+    private var noticeExpiry = Date.distantPast
+    @Published var pinnedUID: String?
+    @Published var outputNotice = ""
+    private var outputAddress = AudioObjectPropertyAddress(mSelector:kAudioHardwarePropertyDefaultOutputDevice,
+        mScope:kAudioObjectPropertyScopeGlobal,mElement:kAudioObjectPropertyElementMain)
+    private let hardware = AudioObjectID(kAudioObjectSystemObject)
     private var lastDetection = Date.distantPast
     private var lastCheck = Date.distantPast
     private var lastDrag = Date.distantPast
@@ -89,6 +99,21 @@ private struct Identity {
         started = true
         if CommandLine.arguments.contains("--login-on") { setLaunchAtLogin(true) }
         refreshLogin()
+        let listener: AudioObjectPropertyListenerBlock = { [weak self] _,_ in
+            Task { @MainActor [weak self] in
+                guard let self, self.started else { return }
+                self.poll()
+            }
+        }
+        if AudioObjectAddPropertyListenerBlock(hardware,&outputAddress,.main,listener) == noErr {
+            routeListener = listener
+        }
+        // The updater may explicitly retain a wired headset already in use.
+        if CommandLine.arguments.contains("--keep-wired"),
+           let wired = SystemVolume.outputDevices().first(where: { $0.id == SystemVolume.defaultOutputDevice() && $0.icon == "headphones" }) {
+            outputChoice.choose(wired.uid)
+            pinnedUID = wired.uid
+        }
         poll()
         if AudioConsent.status() == 2 { AudioConsent.request() }
         let t = Timer(timeInterval:0.6,repeats:true) { [weak self] _ in
@@ -100,6 +125,11 @@ private struct Identity {
     }
     func stopEngine() {
         started = false
+        verifyOutput?.cancel()
+        if let listener = routeListener {
+            AudioObjectRemovePropertyListenerBlock(hardware,&outputAddress,.main,listener)
+            routeListener = nil
+        }
         fade?.cancel()
         clock?.invalidate()
         try? engine.stop()
@@ -174,8 +204,10 @@ private struct Identity {
             let names = triggering.sorted()
             if callers != names { callers = names }
         }
-        let device = SystemVolume.defaultOutputDevice()
-        if outputs != currentOutput || currentDevice != device {
+        let (device, uid) = resolveOutput()
+        if outputs != currentOutput || currentDevice != device || currentUID != uid {
+            if currentDevice != device || currentUID != uid { lastDrag = .distantPast }
+            currentUID = uid
             currentDevice = device
             currentOutput = outputs
             refreshNeeded = true
@@ -196,7 +228,7 @@ private struct Identity {
     private func updatePanel(_ info: [String:Identity]) {
         outputDeviceID = currentDevice
         outputDeviceName = SystemVolume.deviceName()
-        outputDevices = SystemVolume.outputDevices()
+        if outputChoice.uid == nil { outputDevices = SystemVolume.outputDevices() }
         systemMuted = SystemVolume.isMuted()
         if Date().timeIntervalSince(lastDrag) > 0.9, let v = SystemVolume.volume() { systemVolume = Double(v) }
         var running: [String:MixerApp] = [:]
@@ -322,6 +354,55 @@ private struct Identity {
         SystemVolume.setVolume(Float(v))
         systemVolume = v
     }
-    func setOutputDevice(_ id: AudioDeviceID) { SystemVolume.setDefaultOutputDevice(id); poll() }
+    func setOutputDevice(_ device: AudioOutputDevice?) {
+        verifyOutput?.cancel()
+        outputChoice.choose(device?.uid)
+        pinnedUID = device?.uid
+        outputNotice = ""
+        poll()
+    }
+
+    private func notice(_ text:String) {
+        outputNotice = text
+        noticeExpiry = Date().addingTimeInterval(6)
+    }
+
+    private func resolveOutput() -> (AudioDeviceID, String?) {
+        var device = SystemVolume.defaultOutputDevice()
+        var key = SystemVolume.uid(of:device)
+        if !outputNotice.isEmpty && Date() > noticeExpiry { outputNotice = "" }
+        guard let wanted = outputChoice.uid else { return (device,key) }
+        // In steady state (including a closed panel) only compare stable identifiers.
+        if !visible && key == wanted {
+            _ = outputChoice.evaluate(actual:key,available:[],now:ProcessInfo.processInfo.systemUptime)
+            return (device,key)
+        }
+        let endpoints = SystemVolume.outputDevices()
+        if visible && endpoints != outputDevices { outputDevices = endpoints }
+        switch outputChoice.evaluate(actual:key,available:endpoints,now:ProcessInfo.processInfo.systemUptime) {
+        case .select(let id):
+            let status = SystemVolume.setDefaultOutputDevice(id,expectedUID:wanted)
+            device = SystemVolume.defaultOutputDevice()
+            key = SystemVolume.uid(of:device)
+            log.notice("Output selection status=\(status,privacy:.public) verified=\(key == wanted,privacy:.public)")
+            if status != noErr { notice("切换未成功，正在重试") }
+            verifyOutput?.cancel()
+            verifyOutput = Task { @MainActor [weak self] in
+                try? await Task.sleep(for:.milliseconds(160))
+                guard !Task.isCancelled, let self, self.started else { return }
+                self.poll()
+            }
+        case .disconnected:
+            pinnedUID = nil
+            notice("设备已断开，已切回跟随系统")
+        case .conflict:
+            pinnedUID = nil
+            notice("无法固定输出，已跟随系统，请重新选择")
+        case .matched:
+            if !outputNotice.isEmpty { outputNotice = "" }
+        case .follow, .wait: break
+        }
+        return (device,key)
+    }
     func toggleSystemMute() { SystemVolume.setMuted(!systemMuted); poll() }
 }
