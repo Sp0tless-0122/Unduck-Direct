@@ -86,7 +86,7 @@ private struct Identity {
             guard let data = UserDefaults.standard.data(forKey:key) else { return fallback }
             return (try? JSONDecoder().decode(T.self,from:data)) ?? fallback
         }
-        session = MixSession(daily: load("Daily", [String:MixSetting]()))
+        session = MixSession(restoring: store)
         rules = load("Rules", CallRule.presets)
         favorites = load("Pins", Set<String>())
     }
@@ -113,6 +113,7 @@ private struct Identity {
            let wired = SystemVolume.outputDevices().first(where: { $0.id == SystemVolume.defaultOutputDevice() && $0.icon == "headphones" }) {
             outputChoice.choose(wired.uid)
             pinnedUID = wired.uid
+            log.notice("Wired output selected at launch")
         }
         poll()
         if AudioConsent.status() == 2 { AudioConsent.request() }
@@ -125,6 +126,7 @@ private struct Identity {
     }
     func stopEngine() {
         started = false
+        store.synchronize()
         verifyOutput?.cancel()
         if let listener = routeListener {
             AudioObjectRemovePropertyListenerBlock(hardware,&outputAddress,.main,listener)
@@ -156,7 +158,7 @@ private struct Identity {
         let parent = pid > 0 ? NSRunningApplication(processIdentifier:AudioAppMonitor.responsiblePID(for:pid)) : nil
         let child = pid > 0 ? NSRunningApplication(processIdentifier:pid) : nil
         let gui = child?.activationPolicy == .regular ? child : (parent?.activationPolicy == .regular ? parent : child)
-        let bundle = gui?.bundleIdentifier ?? bid ?? ""
+        let bundle = MixSession.appKey(gui?.bundleIdentifier ?? bid ?? "")
         let name = gui?.localizedName ?? processName ?? bid ?? "进程 \(pid)"
         if bid?.lowercased().contains("avconferenced") == true || processName == "avconferenced" {
             return Identity(key:"com.apple.facetime",name:"FaceTime",app:gui)
@@ -206,6 +208,12 @@ private struct Identity {
         }
         let (device, uid) = resolveOutput()
         if outputs != currentOutput || currentDevice != device || currentUID != uid {
+            // Restore the same saved level on a restarted stream or endpoint,
+            // even on a quick disconnect/reconnect within the release ramp.
+            if returning && (currentDevice != device || currentUID != uid) {
+                fade?.cancel()
+                returning = false
+            }
             if currentDevice != device || currentUID != uid { lastDrag = .distantPast }
             currentUID = uid
             currentDevice = device
@@ -219,7 +227,7 @@ private struct Identity {
     }
 
     private func report() {
-        let message = "outputs=\(currentOutput.count) permission=\(authorized) login=\(launchAtLogin) call=\(session.active) override=\(session.control.rawValue) taps=\(engine.activeIDs.count) fade=\(returning) error=\(!issue.isEmpty)"
+        let message = "pinned=\(pinnedUID != nil) daily=\(session.daily.count) calls=\(session.calls.count) outputs=\(currentOutput.count) permission=\(authorized) login=\(launchAtLogin) call=\(session.active) override=\(session.control.rawValue) taps=\(engine.activeIDs.count) fade=\(returning) error=\(!issue.isEmpty)"
         guard message != previousReport else { return }
         previousReport = message
         log.notice("\(message,privacy:.public)")
@@ -233,7 +241,8 @@ private struct Identity {
         if Date().timeIntervalSince(lastDrag) > 0.9, let v = SystemVolume.volume() { systemVolume = Double(v) }
         var running: [String:MixerApp] = [:]
         for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
-            guard let key = app.bundleIdentifier?.lowercased(), app.processIdentifier != getpid() else { continue }
+            guard let bid = app.bundleIdentifier, app.processIdentifier != getpid() else { continue }
+            let key = MixSession.appKey(bid)
             running[key] = MixerApp(id:key,name:app.localizedName ?? key,icon:app.icon)
         }
         var rows = running.filter { favorites.contains($0.key) }
@@ -321,7 +330,8 @@ private struct Identity {
         let wasEnabled = s.enabled
         change(&s)
         session.set(s,key:app.id)
-        if !session.active { save(session.daily,"Daily") }
+        do { try session.saveActive(to:store) }
+        catch { notice("音量未保存，请再试一次") }
         if wasEnabled != s.enabled {
             if s.enabled { reconcile() } else { restore(from:old) }
         } else if let gain = s.gain {
@@ -394,9 +404,11 @@ private struct Identity {
             }
         case .disconnected:
             pinnedUID = nil
+            log.notice("Pinned output disconnected")
             notice("设备已断开，已切回跟随系统")
         case .conflict:
             pinnedUID = nil
+            log.notice("Output conflict, follow system")
             notice("无法固定输出，已跟随系统，请重新选择")
         case .matched:
             if !outputNotice.isEmpty { outputNotice = "" }

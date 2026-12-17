@@ -366,7 +366,7 @@ struct ContentView: View {
                 }
             }
             HStack {
-                Text(active ? "应用音量 · 仅本次通话" : "应用音量").font(.system(size:12,weight:.bold))
+                Text(active ? "通话音量 · 自动保存" : "日常音量 · 自动保存").font(.system(size:12,weight:.bold))
                 Spacer()
                 Menu {
                     ForEach(manager.available) { item in
@@ -438,7 +438,7 @@ struct ChannelRow: View {
         if !setting.enabled { return "直通" }
         if app.ids.isEmpty { return "待播放" }
         if !app.ids.allSatisfy({manager.tapped.contains($0)}) { return "未接管" }
-        return call ? "临时" : "接管"
+        return call ? "通话" : "接管"
     }
     var body: some View {
         HStack(spacing:9) {

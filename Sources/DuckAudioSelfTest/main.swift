@@ -40,7 +40,7 @@ struct DuckAudioSelfTest {
         session.set(MixSetting(enabled: true, volume: 0.8), key: "wx")
         expect(session.setting("late").enabled && session.daily == saved, "new app and isolated call mix", failures: &failures)
         session.update(detected: false)
-        expect(session.setting("music").gain == nil && session.setting("wx") == wechat && session.temporary.isEmpty, "hang up", failures: &failures)
+        expect(session.setting("music").gain == nil && session.setting("wx") == wechat && session.calls["music"]?.volume == 0.2, "hang up", failures: &failures)
         session.update(detected: false, choice: .on)
         for _ in 0..<5000 { session.update(detected: false) }
         expect(session.active, "no timeout", failures: &failures)
@@ -56,6 +56,36 @@ struct DuckAudioSelfTest {
         let data = try! JSONEncoder().encode(session.daily)
         let restored = MixSession(daily: try! JSONDecoder().decode([String: MixSetting].self, from: data))
         expect(restored.setting("wx") == wechat && !restored.active, "relaunch", failures: &failures)
+        // Use an isolated store. Never change the installed mixer's preferences.
+        let domain = "local.unduck.tests." + UUID().uuidString
+        let db = UserDefaults(suiteName:domain)!
+        defer { db.removePersistentDomain(forName:domain) }
+        db.set(data,forKey:"Daily")
+        var memory = MixSession(restoring:db)
+        expect(memory.setting("wx") == wechat, "migration from 1.1", failures:&failures)
+        let normal = MixSetting(enabled:true,volume:0.37)
+        memory.set(normal,key:"Com.Google.Chrome")
+        try! memory.saveActive(to:db)
+        memory.update(detected:true)
+        expect(memory.setting("com.google.chrome.helper") == normal,"new call inherits active daily mix",failures:&failures)
+        let meeting = MixSetting(enabled:true,volume:0.13)
+        memory.set(meeting,key:"com.google.chrome.helper")
+        memory.set(MixSetting(enabled:true,volume:0.46,muted:true),key:"wx")
+        try! memory.saveActive(to:db)
+        memory.update(detected:false)
+        expect(memory.setting("com.google.chrome") == normal && memory.setting("wx") == wechat, "hangup restores daily",failures:&failures)
+        memory.set(MixSetting(enabled:false,volume:0.37),key:"com.google.chrome")
+        try! memory.saveActive(to:db)
+        memory = MixSession(restoring:UserDefaults(suiteName:domain)!)
+        expect(memory.setting("com.google.chrome").gain == nil && memory.setting("com.google.chrome").volume == 0.37, "direct retains level", failures:&failures)
+        memory.update(detected:false, choice:.on)
+        expect(memory.setting("COM.GOOGLE.CHROME") == meeting && memory.setting("wx").muted, "separate restored call profiles", failures:&failures)
+        memory.update(detected:false, choice:.off)
+        expect(memory.setting("wx") == wechat, "manual off restores saved daily",failures:&failures)
+        memory.update(detected:true)
+        expect(memory.setting("com.google.chrome.helper.renderer") == meeting,"automatic and manual share saved call level",failures:&failures)
+        expect(memory.setting("other").volume == 1 && memory.setting("other").enabled,"new call source",failures:&failures)
+        expect(MixSession.appKey("com.tencent.QQMusicMac") != MixSession.appKey("com.tencent.qq"),"separate Tencent applications",failures:&failures)
         let ramp = (0...100).map { MixSession.fade(from: 0, to: 1, elapsed: Double($0)/100) }
         expect(ramp == ramp.sorted() && ramp.first == 0 && ramp.last == 1 && ramp[50] == 0.5, "one second restoration", failures: &failures)
         let rules = CallRule.presets

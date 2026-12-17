@@ -23,31 +23,56 @@ public struct MixSession: Sendable {
         case automatic = "自动", on = "手动开启", off = "手动关闭"
     }
     public private(set) var daily: [String: MixSetting]
-    public private(set) var temporary: [String: MixSetting] = [:]
+    public private(set) var calls: [String: MixSetting]
     public private(set) var detected = false
     public private(set) var control: Control = .automatic
-    public init(daily: [String: MixSetting] = [:]) { self.daily = daily }
+    public init(daily: [String: MixSetting] = [:], calls: [String: MixSetting] = [:]) {
+        self.daily = daily
+        self.calls = calls
+    }
+    public init(restoring store: UserDefaults) {
+        func read(_ key: String) -> [String: MixSetting] {
+            guard let data = store.data(forKey:key) else { return [:] }
+            return (try? JSONDecoder().decode([String:MixSetting].self,from:data)) ?? [:]
+        }
+        // Preserve pre-1.2 daily preferences on the first and subsequent launches.
+        self.init(daily:read("Daily"),calls:read("CallMix"))
+    }
+    public func saveActive(to store: UserDefaults) throws {
+        let data = try JSONEncoder().encode(active ? calls : daily)
+        store.set(data, forKey:active ? "CallMix" : "Daily")
+    }
+    // Normalize child process variants even when the parent GUI app is
+    // temporarily unavailable during a track or output change.
+    public static func appKey(_ raw: String) -> String {
+        let id = raw.lowercased()
+        if let suffix = id.range(of:".helper"), suffix.upperBound == id.endIndex || id[suffix.upperBound] == "." {
+            return String(id[..<suffix.lowerBound])
+        }
+        return id
+    }
     public var active: Bool { control == .on || (control == .automatic && detected) }
 
     // Don't expire a manual override unless a real detection has ended.
     public mutating func update(detected next: Bool, choice: Control? = nil) {
-        let previous = active
         if detected && !next { control = .automatic }
         detected = next
         if let choice { control = choice == .off && !next ? .automatic : choice }
-        if previous != active { temporary.removeAll() }
     }
 
     public func setting(_ key: String) -> MixSetting {
-        let normal = daily[key] ?? MixSetting()
-        return active ? (temporary[key] ?? normal.duringCall) : normal
+        let canonical = Self.appKey(key)
+        let normal = daily[canonical] ?? daily[key] ?? MixSetting()
+        guard active else { return normal }
+        return calls[canonical] ?? calls[key] ?? normal.duringCall
     }
 
     public mutating func set(_ value: MixSetting, key: String) {
+        let key = Self.appKey(key)
         if active {
             var call = value
             call.enabled = true
-            temporary[key] = call
+            calls[key] = call
         } else { daily[key] = value }
     }
 
