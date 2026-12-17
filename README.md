@@ -1,8 +1,23 @@
-# Unduck Direct 1.5.1
+# Unduck Direct
 
-macOS 菜单栏应用。日常听歌默认直通。进入通话模式后自动接管支持的应用，单独调节音量并尝试解除系统音频闪避。通话结束后恢复原有开关和音量。
+**Unduck Direct 是基于 [MrRockySL](https://github.com/MrRockySL) 的 [Unduck Pro 2.3](https://github.com/MrRockySL/Unduck-Pro/tree/v2.3) 修改的非官方 macOS 菜单栏应用。** 感谢原作者开放源码。项目沿用上游的音频处理基础和应用图标，并保留原作者的[版权声明与 MIT 许可证](LICENSE)。
 
-在 [Unduck Pro 2.3](https://github.com/MrRockySL/Unduck-Pro/tree/v2.3) 的 MIT 许可下修改。原项目作者为 MrRockySL，详见 LICENSE。本地定制版使用独立的应用标识 local.unduck.direct。已打包版本适用于 Apple Silicon，要求 macOS 15 或更高版本。使用本机临时签名，未经 Apple 公证。
+日常听歌时，新应用默认直通。白名单中的应用开始使用麦克风后，Unduck Direct 尝试解除音频闪避，并为支持的应用启用独立音量控制。通话结束后恢复日常开关和音量。
+
+## 来源与致谢
+
+- **上游项目** · [Unduck Pro](https://github.com/MrRockySL/Unduck-Pro)，Copyright © 2026 MrRockySL。原始源码和图标见 [v2.3](https://github.com/MrRockySL/Unduck-Pro/tree/v2.3)。
+- **调研参考** · 开发前还对比了 [chewei3 的 AppMixer](https://github.com/chewei3/AppMixer) 和 [anegoda1995 的 ShutTheDuckOff](https://github.com/anegoda1995/ShutTheDuckOff)。感谢这些项目对 macOS 应用音量控制和通话闪避问题的探索。
+- **本分支改动** · 日常直通与通话自动接管、两套独立音量记忆、内建耳机插孔优先、设备切换策略、音频诊断以及控制中心风格的菜单栏面板。
+
+## 运行环境
+
+支持 macOS 15 或更高版本，原生液态玻璃需要 macOS 26 或更高版本。本地测试使用 Apple Silicon。应用标识为 `local.unduck.direct`。构建脚本使用本机临时签名，未经 Apple 公证。首次使用接管功能需要允许系统音频录制。
+
+## 1.5.2 的变化
+
+- 菜单面板的玻璃和内容共用连续圆角，阴影沿圆角轮廓绘制，避免窗口矩形边线露出。
+- 设置页提供上游项目链接，版本号从应用包中读取。
 
 ## 1.5.1 的变化
 

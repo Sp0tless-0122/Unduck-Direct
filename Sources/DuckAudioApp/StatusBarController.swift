@@ -85,7 +85,7 @@ final class StatusBarController: NSObject {
         )
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.hasShadow = true
+        panel.hasShadow = false
         panel.level = .popUpMenu
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.isReleasedWhenClosed = false
@@ -93,24 +93,7 @@ final class StatusBarController: NSObject {
         panel.animationBehavior = .none
         hostingView.autoresizingMask = [.width, .height]
         hostingView.sizingOptions = [.intrinsicContentSize]
-        if #available(macOS 26, *) {
-            let glass = NSGlassEffectView()
-            glass.style = .regular
-            glass.cornerRadius = 31
-            glass.contentView = hostingView
-            panel.contentView = glass
-        } else {
-            let blur = NSVisualEffectView()
-            blur.material = .popover
-            blur.blendingMode = .behindWindow
-            blur.state = .active
-            blur.wantsLayer = true
-            blur.layer?.cornerRadius = 31
-            blur.layer?.cornerCurve = .continuous
-            blur.layer?.masksToBounds = true
-            blur.addSubview(hostingView)
-            panel.contentView = blur
-        }
+        panel.contentView = PanelSurface(content:hostingView)
 
         super.init()
 
@@ -168,7 +151,6 @@ final class StatusBarController: NSObject {
         positionPanel(for: fitting)
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(nil)
-        panel.invalidateShadow()
         statusItem?.button?.highlight(true)
         installEventMonitors()
     }
@@ -225,7 +207,8 @@ final class StatusBarController: NSObject {
             x = min(max(x, bounds.minX), bounds.maxX - size.width)
             y = max(y, bounds.minY)
         }
-        let frame = NSRect(origin: CGPoint(x:x,y:y),size:size)
+        let margin = PanelSurface.margin
+        let frame = NSRect(origin: CGPoint(x:x,y:y),size:size).insetBy(dx:-margin,dy:-margin)
         if animate && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0.20
@@ -260,6 +243,14 @@ final class StatusBarController: NSObject {
                     return event
                 }
                 let clickedWindow = event.window
+                if clickedWindow === self.panel {
+                    let margin = PanelSurface.margin
+                    if let bounds = self.panel.contentView?.bounds,
+                       !bounds.insetBy(dx:margin,dy:margin).contains(event.locationInWindow) {
+                        self.closePanel()
+                        return nil
+                    }
+                }
                 let inPanel = clickedWindow === self.panel
                     || (clickedWindow.map { self.panel.childWindows?.contains($0) ?? false } ?? false)
                     || (clickedWindow.map { String(describing: type(of: $0)).contains("Popover") } ?? false)

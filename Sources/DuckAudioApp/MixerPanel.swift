@@ -98,7 +98,7 @@ struct ContentView: View {
             }.clipped()
         }
         .padding(14).frame(width:376)
-        .background(background,in:RoundedRectangle(cornerRadius:31,style:.continuous))
+        .background(background,in:RoundedRectangle(cornerRadius:PanelSurface.radius,style:.continuous))
         .foregroundStyle(scheme == .dark ? Color.white : Color.black.opacity(0.90))
         .tint(.blue)
         .onGeometryChange(for:CGSize.self) { $0.size } action: { _ in onLayoutChange() }
@@ -331,12 +331,14 @@ struct ContentView: View {
                     if confirmReset { manager.resetRules() }
                     confirmReset.toggle()
                 }.buttonStyle(.link).padding(.leading,6)
-                Text("基于 Unduck Pro 2.3 · MrRockySL").font(.caption).foregroundStyle(.secondary).padding(.leading,6)
+                Link("基于 MrRockySL 的 Unduck Pro 2.3 · MIT 许可",
+                     destination:URL(string:"https://github.com/MrRockySL/Unduck-Pro/tree/v2.3")!)
+                    .font(.caption).padding(.leading,6)
             }
         }.frame(height:min(456,max(120,space-47)))
         Divider().padding(.vertical,8)
         HStack {
-            Text("Unduck Direct 1.5.1").font(.caption).foregroundStyle(.secondary)
+            Text("Unduck Direct " + (Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "")).font(.caption).foregroundStyle(.secondary)
             Spacer()
             Button { NSApp.terminate(nil) } label: { Label("退出", systemImage:"power") }.buttonStyle(.plain)
         }.padding(.horizontal,7).frame(height:26)
